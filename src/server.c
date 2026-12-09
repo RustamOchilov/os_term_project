@@ -4,7 +4,23 @@
 #include <unistd.h>
 #include <arpa/inet.h>
 #include <sys/socket.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdint.h>
 #include "proto.h"
+
+static void *handle_client(void *arg)
+{
+    int cfd = (int)(intptr_t)arg;
+    char line[1024], reply[1100];
+
+    if (read_line(cfd, line, sizeof line) == 1) {
+        snprintf(reply, sizeof reply, "OK %s\n", line);
+        write_all(cfd, reply, strlen(reply));
+    }
+    close(cfd);
+    return NULL;
+}
 
 int main(int argc, char *argv[])
 {
@@ -13,6 +29,8 @@ int main(int argc, char *argv[])
         return 1;
     }
     int port = atoi(argv[1]);
+
+    signal(SIGPIPE, SIG_IGN);
 
     int lfd = socket(AF_INET, SOCK_STREAM, 0);
     int one = 1;
@@ -39,11 +57,11 @@ int main(int argc, char *argv[])
         printf("server: client connected\n");
         fflush(stdout);
 
-        char line[1024], reply[1100];
-        if (read_line(cfd, line, sizeof line) == 1) {
-            snprintf(reply, sizeof reply, "OK %s\n", line);
-            write_all(cfd, reply, strlen(reply));
+        pthread_t t;
+        if (pthread_create(&t, NULL, handle_client, (void *)(intptr_t)cfd) != 0) {
+            close(cfd);
+            continue;
         }
-        close(cfd);
+        pthread_detach(t);
     }
 }
