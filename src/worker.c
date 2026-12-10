@@ -34,6 +34,8 @@ static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t send_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t fork_mu = PTHREAD_MUTEX_INITIALIZER;
 static int sfd = -1;
+static int active = 0;
+static int shutting_down = 0;
 
 static long now_ms(void)
 {
@@ -98,6 +100,10 @@ static void *run_job(void *arg)
     fcntl(p[1], F_SETFD, FD_CLOEXEC);
     pid = fork();
     if (pid == 0) {
+        sigset_t all;
+        sigfillset(&all);
+        sigprocmask(SIG_UNBLOCK, &all, NULL);
+        signal(SIGPIPE, SIG_DFL);
         setpgid(0, 0);
         dup2(p[1], STDOUT_FILENO);
         dup2(p[1], STDERR_FILENO);
@@ -115,6 +121,10 @@ static void *run_job(void *arg)
     setpgid(pid, pid);
 
     int s = add_slot(t->id, pid);
+    pthread_mutex_lock(&mu);
+    if (shutting_down && s >= 0)
+        kill_slot(s, BY_SHUTDOWN);
+    pthread_mutex_unlock(&mu);
     printf("worker: started %s (pid %d): %s\n", t->id, (int)pid, t->cmd);
     fflush(stdout);
 
@@ -209,6 +219,49 @@ static void *run_job(void *arg)
 
     free(out);
     free(t);
+    pthread_mutex_lock(&mu);
+    active--;
+    pthread_mutex_unlock(&mu);
+    return NULL;
+}
+
+static void shutdown_worker(const char *why)
+{
+    pthread_mutex_lock(&mu);
+    if (shutting_down) {
+        pthread_mutex_unlock(&mu);
+        for (;;)
+            pause();
+    }
+    shutting_down = 1;
+    printf("worker: %s, killing %d running job(s)\n", why, active);
+    fflush(stdout);
+    for (int i = 0; i < MAX_SLOTS; i++)
+        if (slots[i].used)
+            kill_slot(i, BY_SHUTDOWN);
+    pthread_mutex_unlock(&mu);
+
+    long end = now_ms() + 1500;
+    for (;;) {
+        pthread_mutex_lock(&mu);
+        int left = active;
+        pthread_mutex_unlock(&mu);
+        if (left == 0 || now_ms() > end)
+            break;
+        usleep(10000);
+    }
+    printf("worker: exiting\n");
+    fflush(stdout);
+    exit(0);
+}
+
+static void *signal_thread(void *arg)
+{
+    sigset_t *set = arg;
+    int sig;
+
+    sigwait(set, &sig);
+    shutdown_worker("SIGTERM received");
     return NULL;
 }
 
@@ -235,6 +288,14 @@ int main(int argc, char *argv[])
 
     signal(SIGPIPE, SIG_IGN);
 
+    static sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGTERM);
+    pthread_sigmask(SIG_BLOCK, &set, NULL);
+    pthread_t sig_th;
+    pthread_create(&sig_th, NULL, signal_thread, &set);
+    pthread_detach(sig_th);
+
     sfd = connect_to(argv[1], argv[2]);
     if (sfd < 0) {
         fprintf(stderr, "worker: cannot connect to %s:%s\n", argv[1], argv[2]);
@@ -256,6 +317,14 @@ int main(int argc, char *argv[])
         int timeout, off = 0;
 
         if (sscanf(line, "JOB %63s %d %n", id, &timeout, &off) == 2 && off > 0) {
+            pthread_mutex_lock(&mu);
+            if (shutting_down) {
+                pthread_mutex_unlock(&mu);
+                continue;
+            }
+            active++;
+            pthread_mutex_unlock(&mu);
+
             struct task *t = malloc(sizeof *t);
             snprintf(t->id, sizeof t->id, "%s", id);
             t->timeout = timeout;
@@ -265,6 +334,9 @@ int main(int argc, char *argv[])
             if (pthread_create(&th, NULL, run_job, t) != 0) {
                 send_report(id, "SIGNAL", 0, NULL, 0);
                 free(t);
+                pthread_mutex_lock(&mu);
+                active--;
+                pthread_mutex_unlock(&mu);
                 continue;
             }
             pthread_detach(th);
@@ -273,7 +345,6 @@ int main(int argc, char *argv[])
         }
     }
 
-    printf("worker: server closed the connection\n");
-    fflush(stdout);
+    shutdown_worker("server closed the connection");
     return 0;
 }

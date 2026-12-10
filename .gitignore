@@ -3,3 +3,4 @@ worker
 client
 jobs.log
 out/
+.DS_Store

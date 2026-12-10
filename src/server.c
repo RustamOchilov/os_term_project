@@ -9,13 +9,16 @@
 #include <stdint.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <time.h>
 #include "proto.h"
+#include "journal.h"
 
 #define TEAM 13
 
 #define MAX_JOBS 4096
 #define CMD_MAX  1024
 #define MAX_WORKERS 64
+#define AGING_SEC 10
 
 enum state { QUEUED, RUNNING, DONE, KILLED_TIMEOUT, KILLED_SIGNAL, CANCELLED };
 
@@ -26,6 +29,7 @@ struct job {
     enum state st;
     int code;
     int worker;
+    time_t since;
 };
 
 struct worker {
@@ -39,30 +43,99 @@ static struct job jobs[MAX_JOBS + 1];
 static int njobs = 0;
 static struct worker workers[MAX_WORKERS];
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+static int lfd = -1;
+static int jfd = -1;
 
-static void status_text(int n, char *out, size_t size)
+static void state_words(enum state st, int code, char *out, size_t size)
 {
-    struct job *j = &jobs[n];
-
-    switch (j->st) {
-    case QUEUED:         snprintf(out, size, "T%d-%d QUEUED", TEAM, n); break;
-    case RUNNING:        snprintf(out, size, "T%d-%d RUNNING", TEAM, n); break;
-    case DONE:           snprintf(out, size, "T%d-%d DONE %d", TEAM, n, j->code); break;
-    case KILLED_TIMEOUT: snprintf(out, size, "T%d-%d KILLED TIMEOUT", TEAM, n); break;
-    case KILLED_SIGNAL:  snprintf(out, size, "T%d-%d KILLED SIGNAL %d", TEAM, n, j->code); break;
-    case CANCELLED:      snprintf(out, size, "T%d-%d CANCELLED", TEAM, n); break;
+    switch (st) {
+    case QUEUED:         snprintf(out, size, "QUEUED"); break;
+    case RUNNING:        snprintf(out, size, "RUNNING"); break;
+    case DONE:           snprintf(out, size, "DONE %d", code); break;
+    case KILLED_TIMEOUT: snprintf(out, size, "KILLED TIMEOUT"); break;
+    case KILLED_SIGNAL:  snprintf(out, size, "KILLED SIGNAL %d", code); break;
+    case CANCELLED:      snprintf(out, size, "CANCELLED"); break;
     }
 }
 
-static void set_state(int n, enum state st, int code)
+static void status_text(int n, char *out, size_t size)
 {
-    char text[64];
+    char words[32];
 
-    jobs[n].st = st;
-    jobs[n].code = code;
-    status_text(n, text, sizeof text);
-    printf("server: %s\n", text);
+    state_words(jobs[n].st, jobs[n].code, words, sizeof words);
+    snprintf(out, size, "T%d-%d %s", TEAM, n, words);
+}
+
+static void apply(const char *line)
+{
+    int team, n, timeout, prio, off = 0, code = 0;
+    char w1[32], w2[32];
+
+    if (sscanf(line, "SUBMIT T%d-%d %d %d %n", &team, &n, &timeout, &prio, &off) == 4 && off > 0) {
+        if (team != TEAM || n < 1 || n > MAX_JOBS)
+            return;
+        snprintf(jobs[n].cmd, CMD_MAX, "%s", line + off);
+        jobs[n].timeout = timeout;
+        jobs[n].prio = prio;
+        jobs[n].st = QUEUED;
+        jobs[n].code = 0;
+        jobs[n].worker = -1;
+        jobs[n].since = time(NULL);
+        if (n > njobs)
+            njobs = n;
+        return;
+    }
+
+    int k = sscanf(line, "STATE T%d-%d %31s %31s %d", &team, &n, w1, w2, &code);
+    if (k < 3 || team != TEAM || n < 1 || n > njobs)
+        return;
+    if (strcmp(w1, "QUEUED") == 0) {
+        jobs[n].st = QUEUED;
+    } else if (strcmp(w1, "RUNNING") == 0) {
+        jobs[n].st = RUNNING;
+    } else if (strcmp(w1, "CANCELLED") == 0) {
+        jobs[n].st = CANCELLED;
+    } else if (strcmp(w1, "DONE") == 0 && k >= 4) {
+        jobs[n].st = DONE;
+        jobs[n].code = atoi(w2);
+    } else if (strcmp(w1, "KILLED") == 0 && k >= 4 && strcmp(w2, "TIMEOUT") == 0) {
+        jobs[n].st = KILLED_TIMEOUT;
+    } else if (strcmp(w1, "KILLED") == 0 && k == 5 && strcmp(w2, "SIGNAL") == 0) {
+        jobs[n].st = KILLED_SIGNAL;
+        jobs[n].code = code;
+    }
+}
+
+static int change(const char *line)
+{
+    if (journal_append(jfd, line) != 0) {
+        fprintf(stderr, "server: journal write failed: %s\n", line);
+        return -1;
+    }
+    apply(line);
+    return 0;
+}
+
+static int set_state(int n, enum state st, int code)
+{
+    char words[32], line[96];
+
+    state_words(st, code, words, sizeof words);
+    snprintf(line, sizeof line, "STATE T%d-%d %s", TEAM, n, words);
+    if (change(line) != 0)
+        return -1;
+    printf("server: T%d-%d %s\n", TEAM, n, words);
     fflush(stdout);
+    return 0;
+}
+
+static void requeue_running(void)
+{
+    for (int n = 1; n <= njobs; n++) {
+        if (jobs[n].st == RUNNING)
+            jobs[n].st = QUEUED;
+        jobs[n].worker = -1;
+    }
 }
 
 static int parse_id(const char *s)
@@ -77,12 +150,26 @@ static int parse_id(const char *s)
     return n;
 }
 
+static int effective_prio(int n, time_t now)
+{
+    return jobs[n].prio + (int)((now - jobs[n].since) / AGING_SEC);
+}
+
 static int pick_next(void)
 {
-    for (int n = 1; n <= njobs; n++)
-        if (jobs[n].st == QUEUED)
-            return n;
-    return -1;
+    time_t now = time(NULL);
+    int best = -1, best_p = -1;
+
+    for (int n = 1; n <= njobs; n++) {
+        if (jobs[n].st != QUEUED)
+            continue;
+        int p = effective_prio(n, now);
+        if (p > best_p) {
+            best = n;
+            best_p = p;
+        }
+    }
+    return best;
 }
 
 static void dispatch(void)
@@ -94,13 +181,20 @@ static void dispatch(void)
             int n = pick_next();
             if (n < 0)
                 return;
+            time_t now = time(NULL);
+            printf("server: pick T%d-%d prio %d, waited %ld s, effective %d\n",
+                   TEAM, n, jobs[n].prio, (long)(now - jobs[n].since),
+                   effective_prio(n, now));
+            if (set_state(n, RUNNING, 0) != 0)
+                return;
             int len = snprintf(msg, sizeof msg, "JOB T%d-%d %d %s\n",
                                TEAM, n, jobs[n].timeout, jobs[n].cmd);
-            if (write_all(workers[w].fd, msg, len) < 0)
+            if (write_all(workers[w].fd, msg, len) < 0) {
+                set_state(n, QUEUED, 0);
                 break;
+            }
             jobs[n].worker = w;
             workers[w].busy++;
-            set_state(n, RUNNING, 0);
         }
     }
 }
@@ -114,6 +208,7 @@ static void save_output(int n, const char *out, size_t len)
     if (fd < 0)
         return;
     write_all(fd, out, len);
+    fsync(fd);
     close(fd);
 }
 
@@ -243,14 +338,17 @@ static void *handle_client(void *arg)
             strlen(cmd) >= CMD_MAX || njobs >= MAX_JOBS) {
             snprintf(reply, sizeof reply, "ERR bad submit\n");
         } else {
-            n = ++njobs;
-            strcpy(jobs[n].cmd, cmd);
-            jobs[n].timeout = timeout;
-            jobs[n].prio = prio;
-            jobs[n].worker = -1;
-            set_state(n, QUEUED, 0);
-            snprintf(reply, sizeof reply, "OK T%d-%d\n", TEAM, n);
-            dispatch();
+            char jl[JOURNAL_LINE];
+            n = njobs + 1;
+            snprintf(jl, sizeof jl, "SUBMIT T%d-%d %d %d %s", TEAM, n, timeout, prio, cmd);
+            if (change(jl) != 0) {
+                snprintf(reply, sizeof reply, "ERR journal write failed\n");
+            } else {
+                printf("server: T%d-%d QUEUED: %s\n", TEAM, n, cmd);
+                fflush(stdout);
+                snprintf(reply, sizeof reply, "OK T%d-%d\n", TEAM, n);
+                dispatch();
+            }
         }
     } else if (sscanf(line, "STATUS %63s", id) == 1) {
         n = parse_id(id);
@@ -297,6 +395,18 @@ static void *handle_client(void *arg)
     return NULL;
 }
 
+static void *signal_thread(void *arg)
+{
+    sigset_t *set = arg;
+    int sig;
+
+    sigwait(set, &sig);
+    printf("server: SIGTERM received, shutting down\n");
+    fflush(stdout);
+    close(lfd);
+    exit(0);
+}
+
 int main(int argc, char *argv[])
 {
     if (argc != 2) {
@@ -308,7 +418,31 @@ int main(int argc, char *argv[])
     signal(SIGPIPE, SIG_IGN);
     mkdir("out", 0755);
 
-    int lfd = socket(AF_INET, SOCK_STREAM, 0);
+    int r = journal_read_open("jobs.log");
+    char jl[JOURNAL_LINE];
+    while (journal_next(r, jl, sizeof jl) == 1)
+        apply(jl);
+    journal_read_close(r);
+    requeue_running();
+    jfd = journal_open("jobs.log");
+    if (jfd < 0) {
+        perror("jobs.log");
+        return 1;
+    }
+    if (njobs > 0) {
+        printf("server: recovered %d jobs from jobs.log\n", njobs);
+        fflush(stdout);
+    }
+
+    static sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGTERM);
+    pthread_sigmask(SIG_BLOCK, &set, NULL);
+    pthread_t sig_th;
+    pthread_create(&sig_th, NULL, signal_thread, &set);
+    pthread_detach(sig_th);
+
+    lfd = socket(AF_INET, SOCK_STREAM, 0);
     int one = 1;
     setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
 
@@ -330,6 +464,7 @@ int main(int argc, char *argv[])
         int cfd = accept(lfd, NULL, NULL);
         if (cfd < 0)
             continue;
+        no_delay(cfd);
         printf("server: client connected\n");
         fflush(stdout);
 

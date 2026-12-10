@@ -3,6 +3,8 @@
 #include <unistd.h>
 #include <netdb.h>
 #include <sys/socket.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include "proto.h"
 
 int read_line(int fd, char *buf, int size)
@@ -60,7 +62,16 @@ int connect_to(const char *host, const char *port)
         fd = -1;
     }
     freeaddrinfo(res);
+    if (fd >= 0)
+        no_delay(fd);
     return fd;
+}
+
+void no_delay(int fd)
+{
+    int one = 1;
+
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
 }
 
 int read_exact(int fd, char *buf, size_t len)
