@@ -11,7 +11,7 @@
 #include <sys/stat.h>
 #include "proto.h"
 
-#define TEAM 12
+#define TEAM 13
 
 #define MAX_JOBS 4096
 #define CMD_MAX  1024
@@ -117,6 +117,31 @@ static void save_output(int n, const char *out, size_t len)
     close(fd);
 }
 
+static void send_output(int cfd, int n)
+{
+    char path[64], head[64];
+    char *data = NULL;
+    size_t len = 0;
+    struct stat st;
+
+    snprintf(path, sizeof path, "out/T%d-%d", TEAM, n);
+    int fd = open(path, O_RDONLY);
+    if (fd >= 0) {
+        if (fstat(fd, &st) == 0 && st.st_size > 0) {
+            data = malloc(st.st_size);
+            if (data != NULL && read_exact(fd, data, st.st_size) == 1)
+                len = st.st_size;
+        }
+        close(fd);
+    }
+
+    int hl = snprintf(head, sizeof head, "DATA %zu\n", len);
+    write_all(cfd, head, hl);
+    if (len > 0)
+        write_all(cfd, data, len);
+    free(data);
+}
+
 static void serve_worker(int fd, int k)
 {
     int w;
@@ -199,7 +224,7 @@ static void *handle_client(void *arg)
 {
     int cfd = (int)(intptr_t)arg;
     char line[2048], reply[2200], text[64], id[64];
-    int timeout, prio, off = 0, n;
+    int timeout, prio, off = 0, n, fetch_n = 0;
 
     if (read_line(cfd, line, sizeof line) != 1) {
         close(cfd);
@@ -235,12 +260,39 @@ static void *handle_client(void *arg)
             status_text(n, text, sizeof text);
             snprintf(reply, sizeof reply, "OK %s\n", text);
         }
+    } else if (sscanf(line, "CANCEL %63s", id) == 1) {
+        n = parse_id(id);
+        if (n < 0) {
+            snprintf(reply, sizeof reply, "UNKNOWN %s UNKNOWN\n", id);
+        } else if (jobs[n].st == QUEUED || jobs[n].st == RUNNING) {
+            if (jobs[n].st == RUNNING && jobs[n].worker >= 0) {
+                char msg[96];
+                int len = snprintf(msg, sizeof msg, "CANCEL T%d-%d\n", TEAM, n);
+                write_all(workers[jobs[n].worker].fd, msg, len);
+            }
+            set_state(n, CANCELLED, 0);
+            snprintf(reply, sizeof reply, "OK T%d-%d CANCELLED\n", TEAM, n);
+        } else {
+            snprintf(reply, sizeof reply, "FAIL T%d-%d ALREADY FINISHED\n", TEAM, n);
+        }
+    } else if (sscanf(line, "FETCH %63s", id) == 1) {
+        n = parse_id(id);
+        if (n < 0) {
+            snprintf(reply, sizeof reply, "UNKNOWN %s UNKNOWN\n", id);
+        } else if (jobs[n].st == QUEUED || jobs[n].st == RUNNING) {
+            snprintf(reply, sizeof reply, "FAIL T%d-%d NOT FINISHED\n", TEAM, n);
+        } else {
+            fetch_n = n;
+        }
     } else {
         snprintf(reply, sizeof reply, "ERR unknown request\n");
     }
     pthread_mutex_unlock(&mu);
 
-    write_all(cfd, reply, strlen(reply));
+    if (fetch_n > 0)
+        send_output(cfd, fetch_n);
+    else
+        write_all(cfd, reply, strlen(reply));
     close(cfd);
     return NULL;
 }

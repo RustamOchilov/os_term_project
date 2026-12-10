@@ -1,4 +1,5 @@
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include "proto.h"
@@ -10,6 +11,23 @@ static int usage(const char *prog)
     return 1;
 }
 
+static int print_data(int fd, const char *line)
+{
+    size_t len;
+
+    if (sscanf(line, "DATA %zu", &len) != 1)
+        return 1;
+    char *buf = malloc(len + 1);
+    if (buf == NULL || (len > 0 && read_exact(fd, buf, len) != 1)) {
+        fprintf(stderr, "client: output cut short\n");
+        free(buf);
+        return 1;
+    }
+    fwrite(buf, 1, len, stdout);
+    free(buf);
+    return 0;
+}
+
 int main(int argc, char *argv[])
 {
     char msg[2048], line[2048];
@@ -18,6 +36,8 @@ int main(int argc, char *argv[])
         return usage(argv[0]);
 
     const char *verb = argv[3];
+    int is_fetch = 0;
+
     if (strcmp(verb, "submit") == 0 && (argc == 6 || argc == 7)) {
         if (strchr(argv[4], '\n') != NULL) {
             fprintf(stderr, "client: command must be one line\n");
@@ -27,6 +47,11 @@ int main(int argc, char *argv[])
                  argv[5], argc == 7 ? argv[6] : "0", argv[4]);
     } else if (strcmp(verb, "status") == 0 && argc == 5) {
         snprintf(msg, sizeof msg, "STATUS %s\n", argv[4]);
+    } else if (strcmp(verb, "cancel") == 0 && argc == 5) {
+        snprintf(msg, sizeof msg, "CANCEL %s\n", argv[4]);
+    } else if (strcmp(verb, "fetch") == 0 && argc == 5) {
+        snprintf(msg, sizeof msg, "FETCH %s\n", argv[4]);
+        is_fetch = 1;
     } else {
         return usage(argv[0]);
     }
@@ -38,28 +63,34 @@ int main(int argc, char *argv[])
     }
 
     write_all(fd, msg, strlen(msg));
-    int got = read_line(fd, line, sizeof line);
-    close(fd);
-    if (got != 1) {
+    if (read_line(fd, line, sizeof line) != 1) {
         fprintf(stderr, "client: no answer from server\n");
+        close(fd);
         return 1;
     }
 
     const char *sp = strchr(line, ' ');
     const char *text = sp ? sp + 1 : "";
+    int rc;
 
-    if (strncmp(line, "OK ", 3) == 0) {
+    if (strncmp(line, "DATA ", 5) == 0) {
+        rc = print_data(fd, line);
+    } else if (strncmp(line, "OK ", 3) == 0) {
         printf("%s\n", text);
-        return 0;
-    }
-    if (strncmp(line, "FAIL ", 5) == 0) {
+        rc = 0;
+    } else if (strncmp(line, "FAIL ", 5) == 0) {
+        if (is_fetch)
+            fprintf(stderr, "%s\n", text);
+        else
+            printf("%s\n", text);
+        rc = 1;
+    } else if (strncmp(line, "UNKNOWN ", 8) == 0) {
         printf("%s\n", text);
-        return 1;
+        rc = 2;
+    } else {
+        fprintf(stderr, "client: %s\n", line);
+        rc = 1;
     }
-    if (strncmp(line, "UNKNOWN ", 8) == 0) {
-        printf("%s\n", text);
-        return 2;
-    }
-    fprintf(stderr, "client: %s\n", line);
-    return 1;
+    close(fd);
+    return rc;
 }
