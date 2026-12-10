@@ -7,12 +7,15 @@
 #include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include "proto.h"
 
 #define TEAM 12
 
 #define MAX_JOBS 4096
 #define CMD_MAX  1024
+#define MAX_WORKERS 64
 
 enum state { QUEUED, RUNNING, DONE, KILLED_TIMEOUT, KILLED_SIGNAL, CANCELLED };
 
@@ -22,10 +25,19 @@ struct job {
     int prio;
     enum state st;
     int code;
+    int worker;
+};
+
+struct worker {
+    int used;
+    int fd;
+    int k;
+    int busy;
 };
 
 static struct job jobs[MAX_JOBS + 1];
 static int njobs = 0;
+static struct worker workers[MAX_WORKERS];
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 
 static void status_text(int n, char *out, size_t size)
@@ -65,6 +77,124 @@ static int parse_id(const char *s)
     return n;
 }
 
+static int pick_next(void)
+{
+    for (int n = 1; n <= njobs; n++)
+        if (jobs[n].st == QUEUED)
+            return n;
+    return -1;
+}
+
+static void dispatch(void)
+{
+    char msg[CMD_MAX + 128];
+
+    for (int w = 0; w < MAX_WORKERS; w++) {
+        while (workers[w].used && workers[w].busy < workers[w].k) {
+            int n = pick_next();
+            if (n < 0)
+                return;
+            int len = snprintf(msg, sizeof msg, "JOB T%d-%d %d %s\n",
+                               TEAM, n, jobs[n].timeout, jobs[n].cmd);
+            if (write_all(workers[w].fd, msg, len) < 0)
+                break;
+            jobs[n].worker = w;
+            workers[w].busy++;
+            set_state(n, RUNNING, 0);
+        }
+    }
+}
+
+static void save_output(int n, const char *out, size_t len)
+{
+    char path[64];
+
+    snprintf(path, sizeof path, "out/T%d-%d", TEAM, n);
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0)
+        return;
+    write_all(fd, out, len);
+    close(fd);
+}
+
+static void serve_worker(int fd, int k)
+{
+    int w;
+    char line[256], id[64], how[16];
+    int code, n;
+    size_t len;
+
+    pthread_mutex_lock(&mu);
+    for (w = 0; w < MAX_WORKERS; w++)
+        if (!workers[w].used)
+            break;
+    if (w == MAX_WORKERS || k < 1) {
+        pthread_mutex_unlock(&mu);
+        close(fd);
+        return;
+    }
+    workers[w].used = 1;
+    workers[w].fd = fd;
+    workers[w].k = k;
+    workers[w].busy = 0;
+    printf("server: worker %d connected, K=%d\n", w, k);
+    fflush(stdout);
+    dispatch();
+    pthread_mutex_unlock(&mu);
+
+    while (read_line(fd, line, sizeof line) == 1) {
+        if (sscanf(line, "REPORT %63s %15s %d %zu", id, how, &code, &len) != 4)
+            continue;
+        char *out = malloc(len + 1);
+        if (out == NULL || (len > 0 && read_exact(fd, out, len) != 1)) {
+            free(out);
+            break;
+        }
+
+        pthread_mutex_lock(&mu);
+        n = parse_id(id);
+        pthread_mutex_unlock(&mu);
+        if (n > 0)
+            save_output(n, out, len);
+        free(out);
+        if (n < 0)
+            continue;
+
+        pthread_mutex_lock(&mu);
+        if (jobs[n].worker == w) {
+            jobs[n].worker = -1;
+            workers[w].busy--;
+            if (jobs[n].st == RUNNING) {
+                if (strcmp(how, "EXIT") == 0)
+                    set_state(n, DONE, code);
+                else if (strcmp(how, "TIMEOUT") == 0)
+                    set_state(n, KILLED_TIMEOUT, 0);
+                else if (strcmp(how, "CANCELLED") == 0)
+                    set_state(n, CANCELLED, 0);
+                else
+                    set_state(n, KILLED_SIGNAL, code);
+            }
+            dispatch();
+        }
+        pthread_mutex_unlock(&mu);
+    }
+
+    pthread_mutex_lock(&mu);
+    workers[w].used = 0;
+    for (n = 1; n <= njobs; n++) {
+        if (jobs[n].worker == w) {
+            jobs[n].worker = -1;
+            if (jobs[n].st == RUNNING)
+                set_state(n, QUEUED, 0);
+        }
+    }
+    printf("server: worker %d left\n", w);
+    fflush(stdout);
+    dispatch();
+    pthread_mutex_unlock(&mu);
+    close(fd);
+}
+
 static void *handle_client(void *arg)
 {
     int cfd = (int)(intptr_t)arg;
@@ -73,6 +203,11 @@ static void *handle_client(void *arg)
 
     if (read_line(cfd, line, sizeof line) != 1) {
         close(cfd);
+        return NULL;
+    }
+
+    if (sscanf(line, "HELLO %d", &n) == 1) {
+        serve_worker(cfd, n);
         return NULL;
     }
 
@@ -87,8 +222,10 @@ static void *handle_client(void *arg)
             strcpy(jobs[n].cmd, cmd);
             jobs[n].timeout = timeout;
             jobs[n].prio = prio;
+            jobs[n].worker = -1;
             set_state(n, QUEUED, 0);
             snprintf(reply, sizeof reply, "OK T%d-%d\n", TEAM, n);
+            dispatch();
         }
     } else if (sscanf(line, "STATUS %63s", id) == 1) {
         n = parse_id(id);
@@ -117,6 +254,7 @@ int main(int argc, char *argv[])
     int port = atoi(argv[1]);
 
     signal(SIGPIPE, SIG_IGN);
+    mkdir("out", 0755);
 
     int lfd = socket(AF_INET, SOCK_STREAM, 0);
     int one = 1;

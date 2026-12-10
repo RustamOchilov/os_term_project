@@ -5,7 +5,6 @@
 #include <sys/socket.h>
 #include "proto.h"
 
-
 int read_line(int fd, char *buf, int size)
 {
     int n = 0;
@@ -28,7 +27,6 @@ int read_line(int fd, char *buf, int size)
     buf[n] = '\0';
     return 1;
 }
-
 
 int write_all(int fd, const char *buf, size_t len)
 {
@@ -63,4 +61,21 @@ int connect_to(const char *host, const char *port)
     }
     freeaddrinfo(res);
     return fd;
+}
+
+int read_exact(int fd, char *buf, size_t len)
+{
+    while (len > 0) {
+        ssize_t r = read(fd, buf, len);
+        if (r == 0)
+            return 0;
+        if (r < 0) {
+            if (errno == EINTR)
+                continue;
+            return -1;
+        }
+        buf += r;
+        len -= r;
+    }
+    return 1;
 }
