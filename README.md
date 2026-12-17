@@ -2,17 +2,18 @@
 
 **Team 13**
 
-**Team leader:** U2410173 Rustamjon Ochilov
+| Member | Student ID | Role |
+|---|---|---|
+| Rustamjon Ochilov | U2410173 | Team leader |
+| Fazliddin Paritdinov | U2410188 | Member |
 
 ## Components and owners
 
-Team 13 has one member, who declares and owns all five components.
-
 | Component | Owner |
 |---|---|
-| Protocol and client | Rustamjon Ochilov |
+| Protocol and client | Fazliddin Paritdinov |
 | Scheduler and policy | Rustamjon Ochilov |
-| Worker and limits | Rustamjon Ochilov |
+| Worker and limits | Fazliddin Paritdinov |
 | Durability and recovery | Rustamjon Ochilov |
 | Operations and report | Rustamjon Ochilov |
 
