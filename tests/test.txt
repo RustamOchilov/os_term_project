@@ -1,0 +1,56 @@
+u2410173$make
+gcc -Wall -pthread -o server src/server.c src/proto.c
+gcc -Wall -pthread -o worker src/worker.c src/proto.c
+gcc -Wall -pthread -o client src/client.c src/proto.c
+u2410173$bash tests/rows.sh 
+== row 1: build and start
+  PASS  row 1: make builds server, worker, client
+  PASS  row 1: server start line
+  PASS  row 1: worker start line
+== row 2: echo hello
+  PASS  row 2: status
+  PASS  row 2: fetch
+== row 3: exit codes
+  PASS  row 3: exit 3
+  PASS  row 3: ls /nonexistent
+  PASS  row 3: fetch contains 'No such file'
+== row 4: timeout
+  PASS  row 4: status
+  PASS  row 4: pgrep finds nothing
+== row 5: cancel
+  PASS  row 5: running
+  PASS  row 5: cancel
+  PASS  row 5: status
+  PASS  row 5: nothing running
+== row 6: K = 1
+  PASS  row 6: never more than 1 at once
+  PASS  row 6: all three DONE 0
+== row 7: eight clients at once
+  PASS  row 7: eight different ids
+  PASS  row 7: all eight DONE 0 within 25 s
+== row 8: a silent client
+  PASS  row 8: submit got an id (T13-17)
+== row 9: unknown id
+  PASS  row 9: status
+  PASS  row 9: exit code
+== row 10: zombies
+  PASS  row 10: no zombies
+== row 11: descriptors
+  PASS  row 11: server fds
+  PASS  row 11: worker fds
+== row 12: SIGTERM
+  PASS  row 12: status
+  PASS  row 12: nothing running
+  PASS  row 12: worker exited
+  PASS  row 12: server exited within 2 s
+  PASS  row 12: new server started
+== row 13: kill -9 and restart
+  PASS  row 13: A
+  PASS  row 13: B
+  PASS  row 13: C
+  PASS  row 13: fetch A
+  PASS  row 13: fetch C
+  PASS  row 13: D is new (T13-4)
+
+passed 35, failed 0
+u2410173$
